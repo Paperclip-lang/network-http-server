@@ -1,0 +1,128 @@
+import { bytes } from "std:bytes";
+
+export function lowerAscii(text: string): string {
+    const result: u8[] = [];
+    for (let index: usize = 0; index < text.length; index++) {
+        let code = text[index];
+        if (code >= 65 && code <= 90) code += 32;
+        result.push(code);
+    }
+    return bytes.toString(result);
+}
+
+export function isToken(text: string): bool {
+    if (text.length == 0) return false;
+    for (let index: usize = 0; index < text.length; index++) {
+        const code = text[index];
+        if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)) continue;
+        if (code == 33 || code == 35 || code == 36 || code == 37 || code == 38 || code == 39 ||
+            code == 42 || code == 43 || code == 45 || code == 46 || code == 94 || code == 95 ||
+            code == 96 || code == 124 || code == 126) continue;
+        return false;
+    }
+    return true;
+}
+
+export function validFieldValue(text: string): bool {
+    for (let index: usize = 0; index < text.length; index++) {
+        const code = text[index];
+        if ((code < 32 && code != 9) || code == 127) return false;
+    }
+    return true;
+}
+
+export class HttpHeader {
+    name: string;
+    value: string;
+}
+
+export class HttpRequest {
+    method: string;
+    url: string;
+    version: string;
+    headers: HttpHeader[];
+    body: u8[];
+
+    header(name: string): string {
+        const key = lowerAscii(name);
+        for (let index: usize = 0; index < this.headers.length; index++) {
+            if (this.headers[index].name == key) return copy this.headers[index].value;
+        }
+        return "";
+    }
+
+    text(): string { return bytes.toString(this.body); }
+}
+
+function reason(status: i32): string {
+    if (status == 200) return "OK";
+    if (status == 201) return "Created";
+    if (status == 204) return "No Content";
+    if (status == 304) return "Not Modified";
+    if (status == 400) return "Bad Request";
+    if (status == 404) return "Not Found";
+    if (status == 413) return "Content Too Large";
+    if (status == 417) return "Expectation Failed";
+    if (status == 431) return "Request Header Fields Too Large";
+    if (status == 500) return "Internal Server Error";
+    if (status == 501) return "Not Implemented";
+    if (status == 505) return "HTTP Version Not Supported";
+    return "";
+}
+
+export class HttpResponse {
+    statusCode: i32;
+    private headers: HttpHeader[];
+    body: u8[];
+
+    constructor() {
+        this.statusCode = 200;
+        this.headers = [];
+        this.body = [];
+    }
+
+    private constructor(status: i32, move headers: HttpHeader[], move body: u8[]) {
+        this.statusCode = status;
+        this.headers = move headers;
+        this.body = move body;
+    }
+
+    setHeader(name: string, value: string): bool {
+        if (!isToken(name) || !validFieldValue(value)) return false;
+        const key = lowerAscii(name);
+        if (key == "content-length" || key == "transfer-encoding" || key == "connection") return false;
+        for (let index: usize = 0; index < this.headers.length; index++) {
+            if (this.headers[index].name == key) {
+                this.headers[index].value = copy value;
+                return true;
+            }
+        }
+        this.headers.push(new HttpHeader(copy key, copy value));
+        return true;
+    }
+
+    end(body: string): HttpResponse {
+        return this.endBytes(bytes.fromString(body));
+    }
+
+    endBytes(move body: u8[]): HttpResponse {
+        return new HttpResponse(this.statusCode, copy this.headers, move body);
+    }
+
+    sendsBody(): bool { return this.statusCode != 204 && this.statusCode != 304; }
+
+    wireHead(version: string, last: bool): u8[] {
+        let status = this.statusCode;
+        if (status < 200 || status > 599) status = 500;
+        let head = `${version} ${status} ${reason(status)}\r\n`;
+        for (let index: usize = 0; index < this.headers.length; index++) {
+            const name = copy this.headers[index].name;
+            const value = copy this.headers[index].value;
+            head = head + `${name}: ${value}\r\n`;
+        }
+        if (this.sendsBody()) head = head + `Content-Length: ${this.body.length}\r\n`;
+        if (last) head = head + "Connection: close\r\n";
+        else if (version == "HTTP/1.0") head = head + "Connection: keep-alive\r\n";
+        return bytes.fromString(head + "\r\n");
+    }
+}

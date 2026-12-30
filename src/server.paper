@@ -1,0 +1,173 @@
+import { UvContext } from "@utils/uv-core";
+import { TcpListener } from "@network/uv";
+import { accept, close as closeTcp, read, write } from "@network/uv/async";
+import { Time } from "std:time";
+import { bytes } from "std:bytes";
+import { HttpRequest, HttpResponse } from "./message";
+import { ChunkedBody, Input, parseHead } from "./protocol";
+
+export class HttpServer {
+    private context: UvContext;
+    private listener: i32;
+    private handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse;
+
+    constructor(move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse) {
+        this.context = new UvContext();
+        this.listener = 0;
+        this.handler = move handler;
+    }
+
+    listen(port: u16): i32 {
+        const status = this.context.openStatus();
+        if (status < 0) return status;
+        if (this.listener > 0) return this.context.tcpPort(this.listener);
+        const bound = new TcpListener(this.context, port);
+        const opened = bound.openStatus();
+        if (opened < 0) return opened;
+        this.listener = bound.handle();
+        return bound.localPort(this.context);
+    }
+
+    contextHandle(): i32 { return this.context.handle(); }
+    listenerHandle(): i32 { return this.listener; }
+
+    copyHandler(): async closure (move HttpRequest, move HttpResponse) => HttpResponse {
+        return copy this.handler;
+    }
+
+    drop(): void { this.context.close(); }
+}
+
+export function createServer(handler: async (move HttpRequest, move HttpResponse) => HttpResponse): HttpServer {
+    return new HttpServer(async (move request, move response) => await handler(move request, move response));
+}
+
+export function createServerWithClosure(move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): HttpServer {
+    return new HttpServer(move handler);
+}
+
+async function writeBytes(context: i32, socket: i32, move data: u8[]): i32 {
+    let offset: usize = 0;
+    while (offset < data.length) {
+        const chunk: u8[] = [];
+        let length = data.length - offset;
+        if (length > 16384) length = 16384;
+        for (let index: usize = 0; index < length; index++) chunk.push(data[offset + index]);
+        const sent = await write(context, socket, move chunk);
+        if (sent.status < 0) return sent.status;
+        offset += length;
+    }
+    return 0;
+}
+
+async function sendResponse(context: i32, socket: i32, move version: string,
+                            move response: HttpResponse, headOnly: bool, last: bool): i32 {
+    const sent = await writeBytes(context, socket, response.wireHead(version, last));
+    if (sent < 0 || headOnly || !response.sendsBody()) return sent;
+    return await writeBytes(context, socket, copy response.body);
+}
+
+async function rejectRequest(context: i32, socket: i32, status: i32): void {
+    const response = new HttpResponse();
+    response.statusCode = status;
+    await sendResponse(context, socket, "HTTP/1.1", move response, false, true);
+}
+
+async function expireRequest(context: i32, socket: i32): void {
+    await Time.sleep(30000);
+    closeTcp(context, socket);
+}
+
+async function serveConnection(context: i32, socket: i32,
+                               move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): void {
+    const input = new Input();
+    for (let requestNumber = 0; requestNumber < 100; requestNumber++) {
+        const deadline = expireRequest(context, socket);
+        let headerSize = input.findHead();
+        while (headerSize == 0 && input.size() < 16384) {
+            const event = await read(context, socket);
+            if (event.status < 0 || event.isEnd()) return;
+            input.append(event.bytes);
+            headerSize = input.findHead();
+        }
+        if (headerSize == 0 || headerSize > 16384) {
+            await rejectRequest(context, socket, 431);
+            return;
+        }
+        const parsed = parseHead(input.takeHead(headerSize));
+        if (parsed.status != 0) {
+            await rejectRequest(context, socket, parsed.status);
+            return;
+        }
+        if (parsed.expectContinue && (parsed.chunked || parsed.length != 0)) {
+            const sent = await writeBytes(context, socket, bytes.fromString("HTTP/1.1 100 Continue\r\n\r\n"));
+            if (sent < 0) return;
+        }
+        const request = copy parsed.request;
+        if (parsed.chunked) {
+            const chunks = new ChunkedBody();
+            let bodyStatus = chunks.feed(input);
+            while (bodyStatus == 0) {
+                const event = await read(context, socket);
+                if (event.status < 0 || event.isEnd()) return;
+                input.append(event.bytes);
+                bodyStatus = chunks.feed(input);
+            }
+            if (bodyStatus != 1) {
+                await rejectRequest(context, socket, bodyStatus);
+                return;
+            }
+            request.body = copy chunks.body;
+        } else {
+            while (input.size() < parsed.length) {
+                const event = await read(context, socket);
+                if (event.status < 0 || event.isEnd()) return;
+                input.append(event.bytes);
+            }
+            request.body = input.take(parsed.length);
+        }
+        cancel(deadline);
+        input.compact();
+        const headOnly = request.method == "HEAD";
+        const version = copy request.version;
+        const last = !parsed.keepAlive || requestNumber == 99;
+        const response = await handler(move request, new HttpResponse());
+        const status = await sendResponse(context, socket, move version, move response, headOnly, last);
+        if (status < 0 || last) return;
+    }
+}
+
+async function serveQueued(context: i32, queue: Channel<i32>,
+                           move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): void {
+    while (true) {
+        const socket = await queue.receive();
+        await serveConnection(context, socket, copy handler);
+        closeTcp(context, socket);
+    }
+}
+
+async function servePool(context: i32, listener: i32, queue: Channel<i32>, workers: i32,
+                         move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): i32 {
+    if (workers > 0) {
+        const worker = serveQueued(context, queue, copy handler);
+        const status = await servePool(context, listener, queue, workers - 1, move handler);
+        cancel(worker);
+        return status;
+    }
+    let status: i32 = 0;
+    while (status == 0) {
+        const incoming = await accept(context, listener);
+        status = incoming.status;
+        if (status == 0) {
+            const socket = incoming.takeConnection();
+            const queued = await queue.send(socket);
+            if (!queued) closeTcp(context, socket);
+        }
+    }
+    return status;
+}
+
+export async function serve(move server: HttpServer): i32 {
+    const queue = new Channel<i32>(16);
+    return await servePool(server.contextHandle(), server.listenerHandle(), queue, 16, server.copyHandler());
+}

@@ -1,0 +1,256 @@
+import { bytes } from "std:bytes";
+import { HttpHeader, HttpRequest, isToken, lowerAscii, validFieldValue } from "./message";
+
+export class Input {
+    private data: u8[];
+    private start: usize;
+    private scan: usize;
+
+    constructor() {
+        this.data = [];
+        this.start = 0;
+        this.scan = 0;
+    }
+
+    size(): usize { return this.data.length - this.start; }
+    byteAt(offset: usize): u8 { return this.data[this.start + offset]; }
+
+    lineSize(): usize {
+        for (let index = this.start; index + 1 < this.data.length; index++) {
+            if (this.data[index] == 13 && this.data[index + 1] == 10) return index + 2 - this.start;
+        }
+        return 0;
+    }
+
+    discard(count: usize): void { this.start += count; }
+
+    append(chunk: u8[]): void {
+        for (let index: usize = 0; index < chunk.length; index++) this.data.push(chunk[index]);
+    }
+
+    findHead(): usize {
+        while (this.scan + 4 <= this.data.length) {
+            const index = this.scan;
+            this.scan++;
+            if (this.data[index] == 13 && this.data[index + 1] == 10 &&
+                this.data[index + 2] == 13 && this.data[index + 3] == 10) {
+                return index + 4 - this.start;
+            }
+        }
+        return 0;
+    }
+
+    take(count: usize): u8[] {
+        const result: u8[] = [];
+        for (let index: usize = 0; index < count; index++) result.push(this.data[this.start + index]);
+        this.start += count;
+        return move result;
+    }
+
+    takeHead(count: usize): string {
+        const head = this.take(count - 4);
+        this.start += 4;
+        return bytes.toString(head);
+    }
+
+    compact(): void {
+        const length = this.size();
+        const remaining = this.take(length);
+        this.data = move remaining;
+        this.start = 0;
+        this.scan = 0;
+    }
+
+    compactChunks(): void {
+        if (this.start >= 16384) this.compact();
+    }
+}
+
+export class ParsedHead {
+    status: i32;
+    request: HttpRequest;
+    length: usize;
+    keepAlive: bool;
+    chunked: bool;
+    expectContinue: bool;
+}
+
+function fail(status: i32): ParsedHead {
+    return new ParsedHead(status, new HttpRequest("", "", "HTTP/1.1", [], []), 0, false, false, false);
+}
+
+function firstColon(line: string): usize {
+    for (let index: usize = 0; index < line.length; index++) {
+        if (line[index] == 58) return index;
+    }
+    return line.length;
+}
+
+function trimOws(text: string): string {
+    let start: usize = 0;
+    let end = text.length;
+    while (start < end && (text[start] == 32 || text[start] == 9)) start++;
+    while (end > start && (text[end - 1] == 32 || text[end - 1] == 9)) end--;
+    return text.slice(start, end);
+}
+
+function validTarget(target: string): bool {
+    if (target.length == 0) return false;
+    for (let index: usize = 0; index < target.length; index++) {
+        if (target[index] <= 32 || target[index] >= 127 || target[index] == 35) return false;
+    }
+    return true;
+}
+
+export function parseHead(text: string): ParsedHead {
+    const lines = text.split("\r\n");
+    const line = lines[0].split(" ");
+    if (line.length != 3 || !isToken(line[0]) || !validTarget(line[1])) return fail(400);
+    const version = copy line[2];
+    if (version != "HTTP/1.1" && version != "HTTP/1.0") return fail(505);
+    if (line[0] == "CONNECT") return fail(501);
+    const headers: HttpHeader[] = [];
+    let length: usize = 0;
+    let hasLength = false;
+    let hasTransfer = false;
+    let chunked = false;
+    let hasHost = false;
+    let hasExpect = false;
+    let expectContinue = false;
+    let wantsClose = false;
+    let wantsKeepAlive = false;
+    for (let row: usize = 1; row < lines.length; row++) {
+        const field = copy lines[row];
+        const colon = firstColon(field);
+        if (colon == field.length) return fail(400);
+        const originalName = field.slice(0, colon);
+        if (!isToken(originalName)) return fail(400);
+        const name = lowerAscii(originalName);
+        const value = trimOws(field.slice(colon + 1, field.length));
+        if (!validFieldValue(value)) return fail(400);
+        if (name == "host") {
+            if (hasHost || value.length == 0) return fail(400);
+            hasHost = true;
+        } else if (name == "content-length") {
+            if (hasLength || value.length == 0) return fail(400);
+            hasLength = true;
+            for (let index: usize = 0; index < value.length; index++) {
+                const digit = value[index];
+                if (digit < 48 || digit > 57) return fail(400);
+                length = length * 10 + (digit as usize) - 48;
+                if (length > 1048576) return fail(413);
+            }
+        } else if (name == "transfer-encoding") {
+            if (hasTransfer) return fail(400);
+            hasTransfer = true;
+            const codings = lowerAscii(value).split(",");
+            if (version != "HTTP/1.1" || trimOws(codings[codings.length - 1]) != "chunked") return fail(400);
+            chunked = codings.length == 1;
+        } else if (name == "expect") {
+            if (hasExpect) return fail(417);
+            hasExpect = true;
+            expectContinue = lowerAscii(value) == "100-continue" && version == "HTTP/1.1";
+        } else if (name == "connection") {
+            const options = lowerAscii(value).split(",");
+            for (let index: usize = 0; index < options.length; index++) {
+                const option = trimOws(options[index]);
+                if (option == "close") wantsClose = true;
+                if (option == "keep-alive") wantsKeepAlive = true;
+            }
+        }
+        headers.push(new HttpHeader(copy name, copy value));
+    }
+    if (version == "HTTP/1.1" && !hasHost) return fail(400);
+    if (hasTransfer && hasLength) return fail(400);
+    if (hasTransfer && !chunked) return fail(501);
+    if (hasExpect && !expectContinue) return fail(417);
+    const request = new HttpRequest(copy line[0], copy line[1], copy version, move headers, []);
+    return new ParsedHead(0, move request, length, !wantsClose && (version == "HTTP/1.1" || wantsKeepAlive),
+                          chunked, expectContinue);
+}
+
+function hexValue(code: u8): i32 {
+    if (code >= 48 && code <= 57) return (code as i32) - 48;
+    if (code >= 65 && code <= 70) return (code as i32) - 55;
+    if (code >= 97 && code <= 102) return (code as i32) - 87;
+    return -1;
+}
+
+// Returns a chunk size or a negative HTTP status.
+function chunkSize(line: string): i32 {
+    let size: i32 = 0;
+    let index: usize = 0;
+    while (index < line.length && line[index] != 59) {
+        const digit = hexValue(line[index]);
+        if (digit < 0) return -400;
+        size = size * 16 + digit;
+        if (size > 1048576) return -413;
+        index++;
+    }
+    if (index == 0 || !validFieldValue(line)) return -400;
+    return size;
+}
+
+export class ChunkedBody {
+    body: u8[];
+    private remaining: usize;
+    private afterData: bool;
+    private trailers: bool;
+    private framing: usize;
+
+    constructor() {
+        this.body = [];
+        this.remaining = 0;
+        this.afterData = false;
+        this.trailers = false;
+        this.framing = 0;
+    }
+
+    // Zero asks for another read, one marks the end, and an HTTP status rejects the request.
+    feed(input: Input): i32 {
+        while (input.size() > 0) {
+            if (this.remaining > 0) {
+                let count = input.size();
+                if (count > this.remaining) count = this.remaining;
+                const chunk = input.take(count);
+                for (let index: usize = 0; index < count; index++) this.body.push(chunk[index]);
+                this.remaining -= count;
+                if (this.remaining == 0) this.afterData = true;
+            } else if (this.afterData) {
+                if (input.size() < 2) return 0;
+                if (input.byteAt(0) != 13 || input.byteAt(1) != 10) return 400;
+                input.discard(2);
+                this.afterData = false;
+            } else {
+                const count = input.lineSize();
+                let limit: usize = 128;
+                if (this.trailers) limit = 8192;
+                if (count == 0) {
+                    if (input.size() >= limit) return 400;
+                    return 0;
+                }
+                this.framing += count;
+                if (this.framing > 65536) return 413;
+                if (count > limit) return 400;
+                const raw = input.take(count - 2);
+                input.discard(2);
+                const line = bytes.toString(raw);
+                if (this.trailers) {
+                    if (count == 2) return 1;
+                    const colon = firstColon(line);
+                    if (colon == line.length || !isToken(line.slice(0, colon)) || !validFieldValue(line)) return 400;
+                } else {
+                    const size = chunkSize(line);
+                    if (size < 0) return -size;
+                    if (size == 0) this.trailers = true;
+                    else {
+                        this.remaining = size as usize;
+                        if (this.body.length + this.remaining > 1048576) return 413;
+                    }
+                }
+            }
+            input.compactChunks();
+        }
+        return 0;
+    }
+}
