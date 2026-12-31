@@ -1,0 +1,143 @@
+import { bytes } from "std:bytes";
+import { close } from "@network/uv/async";
+import { HttpResponse, ResponseTarget } from "./message";
+import { expireConnection, writeBytes } from "./transport";
+
+export class HttpWritable {
+    private target: ResponseTarget;
+    private active: bool;
+    private fixed: bool;
+    private chunked: bool;
+    private body: bool;
+    private mustClose: bool;
+    private left: u64;
+
+    constructor(move target: ResponseTarget, fixed: bool, chunked: bool, body: bool, mustClose: bool, length: u64) {
+        this.target = move target;
+        this.active = false;
+        this.fixed = fixed;
+        this.chunked = chunked;
+        this.body = body;
+        this.mustClose = mustClose;
+        this.left = length;
+    }
+
+    writable(): bool { return this.active; }
+    start(): void { this.active = true; }
+    destination(): ResponseTarget { return copy this.target; }
+    hasBody(): bool { return this.body; }
+    hasChunks(): bool { return this.chunked; }
+
+    consume(size: u64): bool {
+        if (!this.fixed) return true;
+        if (size > this.left) return false;
+        this.left -= size;
+        return true;
+    }
+
+    complete(): bool { return !this.fixed || !this.body || this.left == 0; }
+
+    finish(): HttpResponse {
+        this.active = false;
+        const response = new HttpResponse();
+        response.completeStream(!this.mustClose);
+        return move response;
+    }
+
+    abort(): void {
+        if (!this.active) return;
+        close(this.target.context, this.target.socket);
+        this.active = false;
+    }
+
+    drop(): void { this.abort(); }
+}
+
+async function startResponse(move response: HttpResponse, fixed: bool, length: u64): HttpWritable {
+    const target = response.target();
+    const chunked = !fixed && !target.http10 && response.sendsBody();
+    const mustClose = target.last || (target.http10 && !fixed && !target.headOnly && response.sendsBody());
+    const writer = new HttpWritable(copy target, fixed, chunked, !target.headOnly && response.sendsBody(), mustClose, length);
+    if (target.socket <= 0) return move writer;
+    writer.start();
+    let version = "HTTP/1.1";
+    if (target.http10) version = "HTTP/1.0";
+    const deadline = expireConnection(target.context, target.socket, target.timeout);
+    const status = await writeBytes(target.context, target.socket, response.wireStreamHead(version, mustClose, fixed, chunked, length));
+    cancel(deadline);
+    if (status < 0) writer.abort();
+    return move writer;
+}
+
+export async function begin(move response: HttpResponse): HttpWritable {
+    return await startResponse(move response, false, 0);
+}
+
+export async function beginFixed(move response: HttpResponse, length: u64): HttpWritable {
+    return await startResponse(move response, true, length);
+}
+
+function hexadecimal(size: usize): string {
+    const digits = "0123456789abcdef";
+    let rest = size;
+    let result = "";
+    while (rest > 0) {
+        const digit = rest % 16;
+        result = digits.slice(digit, digit + 1) + result;
+        rest /= 16;
+    }
+    return move result;
+}
+
+async function writeChunk(context: i32, socket: i32, move data: u8[], chunked: bool): i32 {
+    if (!chunked) return await writeBytes(context, socket, move data);
+    const length = hexadecimal(data.length);
+    const prefix = await writeBytes(context, socket, bytes.fromString(`${length}\r\n`));
+    if (prefix < 0) return prefix;
+    const body = await writeBytes(context, socket, move data);
+    if (body < 0) return body;
+    return await writeBytes(context, socket, bytes.fromString("\r\n"));
+}
+
+export async function write(move writer: HttpWritable, move data: u8[]): HttpWritable {
+    if (!writer.writable() || !writer.hasBody() || data.length == 0) return move writer;
+    if (!writer.consume(data.length as u64)) {
+        writer.abort();
+        return move writer;
+    }
+    const target = writer.destination();
+    const deadline = expireConnection(target.context, target.socket, target.timeout);
+    const status = await writeChunk(target.context, target.socket, move data, writer.hasChunks());
+    cancel(deadline);
+    if (status < 0) writer.abort();
+    return move writer;
+}
+
+export async function writeText(move writer: HttpWritable, move text: string): HttpWritable {
+    return await write(move writer, bytes.fromString(text));
+}
+
+function failedStream(): HttpResponse {
+    const response = new HttpResponse();
+    response.completeStream(false);
+    return move response;
+}
+
+export async function end(move writer: HttpWritable): HttpResponse {
+    if (!writer.writable()) return failedStream();
+    if (!writer.complete()) {
+        writer.abort();
+        return failedStream();
+    }
+    if (writer.hasBody() && writer.hasChunks()) {
+        const target = writer.destination();
+        const deadline = expireConnection(target.context, target.socket, target.timeout);
+        const status = await writeBytes(target.context, target.socket, bytes.fromString("0\r\n\r\n"));
+        cancel(deadline);
+        if (status < 0) {
+            writer.abort();
+            return failedStream();
+        }
+    }
+    return writer.finish();
+}

@@ -1,0 +1,23 @@
+import { io, Stream } from "std:io";
+import { HttpResponse } from "./message";
+import { HttpWritable, begin, end, write } from "./stream";
+
+export async function pipeline(move source: Stream, move writer: HttpWritable): HttpResponse {
+    let output = move writer;
+    while (output.writable() && output.hasBody()) {
+        const chunk = await source.readAsync(65536);
+        if (chunk.length == 0) break;
+        output = await write(move output, move chunk);
+    }
+    return await end(move output);
+}
+
+export async function pipeFile(move response: HttpResponse, move path: string): HttpResponse {
+    const source = await io.openReadAsync(path);
+    if (!source.isOpen()) {
+        response.statusCode = 404;
+        return response.end("File unavailable");
+    }
+    const writer = await begin(move response);
+    return await pipeline(move source, move writer);
+}

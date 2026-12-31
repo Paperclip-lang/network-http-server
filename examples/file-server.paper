@@ -1,0 +1,23 @@
+import { argv } from "std:process";
+import { pipeFile } from "../src/io";
+import { HttpRequest, HttpResponse } from "../src/message";
+import { createServerWithClosure, serve } from "../src/server";
+
+async function main(): i32 {
+    const args = argv;
+    if (args.length != 2) {
+        print("Usage: file-server <file>");
+        return 1;
+    }
+    const path = copy args[1];
+    const server = createServerWithClosure(move async(move request: HttpRequest, move response: HttpResponse) => {
+        if (request.url != "/file") {
+            response.statusCode = 404;
+            return response.end("Try /file\n");
+        }
+        response.setHeader("Content-Type", "application/octet-stream");
+        return await pipeFile(move response, copy path);
+    });
+    if (server.listen(8081) < 0) return 1;
+    return await serve(move server);
+}

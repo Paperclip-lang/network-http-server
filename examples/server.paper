@@ -1,6 +1,7 @@
 import { createServer, serve } from "../src/server";
 import { HttpRequest, HttpResponse } from "../src/message";
 import { Time } from "std:time";
+import { argv } from "std:process";
 
 when (target.os == "win32") {
     extern function flushOutput(stream: usize): i32 from "ucrtbase.dll" as "fflush";
@@ -20,7 +21,10 @@ async function main(): i32 {
         }
         return response.end("Hello from Paper!");
     });
-    const port = server.listen(0);
+    const args = argv;
+    let host = "127.0.0.1";
+    if (args.length > 1) host = copy args[1];
+    const port = server.listen(0, host);
     if (port < 0) return 1;
     print(port);
     unsafe { flushOutput(0); }

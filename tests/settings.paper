@@ -1,0 +1,30 @@
+import { createServer, serve } from "../src/server";
+import { HttpRequest, HttpResponse } from "../src/message";
+
+when (target.os == "win32") {
+    extern function flushOutput(stream: usize): i32 from "ucrtbase.dll" as "fflush";
+} else when (target.os == "linux") {
+    extern function flushOutput(stream: usize): i32 from "libc.so.6" as "fflush";
+}
+
+async function main(): i32 {
+    const server = createServer(async (move request: HttpRequest, move response: HttpResponse) => {
+        if (request.url == "/large") {
+            let body = "0123456789abcdef";
+            for (let index = 0; index < 20; index++) body = body + body;
+            return response.end(body);
+        }
+        return response.end("received");
+    });
+    server.options.headersTimeout = 120;
+    server.options.requestTimeout = 350;
+    server.options.keepAliveTimeout = 180;
+    server.options.responseTimeout = 500;
+    server.options.maxRequestsPerSocket = 2;
+    server.options.maxConnections = 4;
+    const port = server.listen(0);
+    if (port < 0) return 1;
+    print(port);
+    unsafe { flushOutput(0); }
+    return await serve(move server);
+}

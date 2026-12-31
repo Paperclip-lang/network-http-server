@@ -1,0 +1,18 @@
+import { close, read } from "@network/uv/async";
+import { UvAsyncEvent } from "@utils/uv-core/async";
+import { HttpSocket } from "./message";
+import { writeBytes } from "./transport";
+
+export async function socketRead(socket: HttpSocket): UvAsyncEvent {
+    if (!socket.upgraded) return new UvAsyncEvent(0, 0, -1, 0, []);
+    return await read(socket.context, socket.handle);
+}
+
+export async function socketWrite(socket: HttpSocket, move data: u8[]): i32 {
+    if (!socket.upgraded) return -1;
+    return await writeBytes(socket.context, socket.handle, move data);
+}
+
+export function destroySocket(socket: HttpSocket): i32 {
+    return close(socket.context, socket.handle);
+}

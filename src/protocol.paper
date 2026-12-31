@@ -73,10 +73,11 @@ export class ParsedHead {
     keepAlive: bool;
     chunked: bool;
     expectContinue: bool;
+    upgrade: bool;
 }
 
 function fail(status: i32): ParsedHead {
-    return new ParsedHead(status, new HttpRequest("", "", "HTTP/1.1", [], []), 0, false, false, false);
+    return new ParsedHead(status, new HttpRequest("", "", "HTTP/1.1", [], []), 0, false, false, false, false);
 }
 
 function firstColon(line: string): usize {
@@ -118,6 +119,8 @@ export function parseHead(text: string): ParsedHead {
     let hasExpect = false;
     let expectContinue = false;
     let wantsClose = false;
+    let wantsUpgrade = false;
+    let hasUpgrade = false;
     let wantsKeepAlive = false;
     for (let row: usize = 1; row < lines.length; row++) {
         const field = copy lines[row];
@@ -150,10 +153,13 @@ export function parseHead(text: string): ParsedHead {
             if (hasExpect) return fail(417);
             hasExpect = true;
             expectContinue = lowerAscii(value) == "100-continue" && version == "HTTP/1.1";
+        } else if (name == "upgrade") {
+            if (value.length != 0) hasUpgrade = true;
         } else if (name == "connection") {
             const options = lowerAscii(value).split(",");
             for (let index: usize = 0; index < options.length; index++) {
                 const option = trimOws(options[index]);
+                if (option == "upgrade") wantsUpgrade = true;
                 if (option == "close") wantsClose = true;
                 if (option == "keep-alive") wantsKeepAlive = true;
             }
@@ -166,7 +172,7 @@ export function parseHead(text: string): ParsedHead {
     if (hasExpect && !expectContinue) return fail(417);
     const request = new HttpRequest(copy line[0], copy line[1], copy version, move headers, []);
     return new ParsedHead(0, move request, length, !wantsClose && (version == "HTTP/1.1" || wantsKeepAlive),
-                          chunked, expectContinue);
+                          chunked, expectContinue, version == "HTTP/1.1" && wantsUpgrade && hasUpgrade);
 }
 
 function hexValue(code: u8): i32 {

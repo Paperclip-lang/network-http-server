@@ -36,12 +36,29 @@ export class HttpHeader {
     value: string;
 }
 
+export struct HttpSocket {
+    context: i32;
+    handle: i32;
+    upgraded: bool;
+}
+
 export class HttpRequest {
     method: string;
     url: string;
     version: string;
     headers: HttpHeader[];
     body: u8[];
+    socket: HttpSocket;
+
+    constructor(move method: string, move url: string, move version: string,
+                move headers: HttpHeader[], move body: u8[]) {
+        this.method = move method;
+        this.url = move url;
+        this.version = move version;
+        this.headers = move headers;
+        this.body = move body;
+        this.socket = { context: 0, handle: 0, upgraded: false };
+    }
 
     header(name: string): string {
         const key = lowerAscii(name);
@@ -61,8 +78,10 @@ function reason(status: i32): string {
     if (status == 304) return "Not Modified";
     if (status == 400) return "Bad Request";
     if (status == 404) return "Not Found";
+    if (status == 408) return "Request Timeout";
     if (status == 413) return "Content Too Large";
     if (status == 417) return "Expectation Failed";
+    if (status == 426) return "Upgrade Required";
     if (status == 431) return "Request Header Fields Too Large";
     if (status == 500) return "Internal Server Error";
     if (status == 501) return "Not Implemented";
@@ -70,18 +89,50 @@ function reason(status: i32): string {
     return "";
 }
 
+export class ResponseTarget {
+    context: i32;
+    socket: i32;
+    http10: bool;
+    headOnly: bool;
+    last: bool;
+    timeout: u64;
+}
+
 export class HttpResponse {
     statusCode: i32;
     private headers: HttpHeader[];
+    private destination: ResponseTarget;
+    private streamResult: i32;
     body: u8[];
 
     constructor() {
+        this.streamResult = 0;
         this.statusCode = 200;
         this.headers = [];
         this.body = [];
+        this.destination = new ResponseTarget(0, 0, false, false, true, 0);
     }
 
-    private constructor(status: i32, move headers: HttpHeader[], move body: u8[]) {
+    constructor(move target: ResponseTarget) {
+        this.streamResult = 0;
+        this.statusCode = 200;
+        this.headers = [];
+        this.body = [];
+        this.destination = move target;
+    }
+
+    completeStream(reusable: bool): void {
+        if (reusable) this.streamResult = 1;
+        else this.streamResult = -1;
+    }
+
+    streamingResult(): i32 { return this.streamResult; }
+
+    target(): ResponseTarget { return copy this.destination; }
+
+    private constructor(status: i32, move headers: HttpHeader[], move body: u8[], move target: ResponseTarget) {
+        this.destination = move target;
+        this.streamResult = 0;
         this.statusCode = status;
         this.headers = move headers;
         this.body = move body;
@@ -106,12 +157,18 @@ export class HttpResponse {
     }
 
     endBytes(move body: u8[]): HttpResponse {
-        return new HttpResponse(this.statusCode, copy this.headers, move body);
+        const result = new HttpResponse(this.statusCode, copy this.headers, move body, copy this.destination);
+        result.streamResult = this.streamResult;
+        return move result;
     }
 
     sendsBody(): bool { return this.statusCode != 204 && this.statusCode != 304; }
 
     wireHead(version: string, last: bool): u8[] {
+        return this.wireStreamHead(version, last, true, false, this.body.length as u64);
+    }
+
+    wireStreamHead(version: string, last: bool, fixed: bool, chunked: bool, length: u64): u8[] {
         let status = this.statusCode;
         if (status < 200 || status > 599) status = 500;
         let head = `${version} ${status} ${reason(status)}\r\n`;
@@ -120,7 +177,8 @@ export class HttpResponse {
             const value = copy this.headers[index].value;
             head = head + `${name}: ${value}\r\n`;
         }
-        if (this.sendsBody()) head = head + `Content-Length: ${this.body.length}\r\n`;
+        if (this.sendsBody() && fixed) head = head + `Content-Length: ${length}\r\n`;
+        if (this.sendsBody() && chunked) head = head + "Transfer-Encoding: chunked\r\n";
         if (last) head = head + "Connection: close\r\n";
         else if (version == "HTTP/1.0") head = head + "Connection: keep-alive\r\n";
         return bytes.fromString(head + "\r\n");
