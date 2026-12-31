@@ -1,27 +1,51 @@
 import { UvContext } from "@utils/uv-core";
 import { TcpListener } from "@network/uv";
-import { accept, close as closeTcp, read, write } from "@network/uv/async";
+import { accept, close as closeTcp, interruptRead, read, write } from "@network/uv/async";
 import { Time } from "std:time";
 import { bytes } from "std:bytes";
 import { HttpRequest, HttpResponse } from "./message";
 import { ChunkedBody, Input, parseHead } from "./protocol";
 
+export struct HttpServerOptions {
+    headersTimeout: u64;
+    requestTimeout: u64;
+    keepAliveTimeout: u64;
+    responseTimeout: u64;
+    maxConnections: i32;
+    maxRequestsPerSocket: i32;
+}
+
+function validOptions(options: HttpServerOptions): bool {
+    const largestTimeout: u64 = 18446744073709;
+    return options.headersTimeout <= largestTimeout && options.requestTimeout <= largestTimeout &&
+           options.keepAliveTimeout <= largestTimeout && options.responseTimeout <= largestTimeout &&
+           options.maxConnections >= 1 && options.maxConnections <= 126 && options.maxRequestsPerSocket >= 0;
+}
+
 export class HttpServer {
+    options: HttpServerOptions;
     private context: UvContext;
     private listener: i32;
     private handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse;
 
     constructor(move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse) {
+        this.options = { headersTimeout: 10000, requestTimeout: 30000, keepAliveTimeout: 5000,
+                         responseTimeout: 30000, maxConnections: 16, maxRequestsPerSocket: 100 };
         this.context = new UvContext();
         this.listener = 0;
         this.handler = move handler;
     }
 
     listen(port: u16): i32 {
+        return this.listen(port, "127.0.0.1");
+    }
+
+    listen(port: u16, host: string): i32 {
+        if (!validOptions(this.options)) return -1;
         const status = this.context.openStatus();
         if (status < 0) return status;
         if (this.listener > 0) return this.context.tcpPort(this.listener);
-        const bound = new TcpListener(this.context, port);
+        const bound = new TcpListener(this.context, port, host);
         const opened = bound.openStatus();
         if (opened < 0) return opened;
         this.listener = bound.handle();
@@ -61,47 +85,81 @@ async function writeBytes(context: i32, socket: i32, move data: u8[]): i32 {
 }
 
 async function sendResponse(context: i32, socket: i32, move version: string,
-                            move response: HttpResponse, headOnly: bool, last: bool): i32 {
+                            move response: HttpResponse, headOnly: bool, last: bool, timeout: u64): i32 {
+    const deadline = expireConnection(context, socket, timeout);
     const sent = await writeBytes(context, socket, response.wireHead(version, last));
     if (sent < 0 || headOnly || !response.sendsBody()) return sent;
     return await writeBytes(context, socket, copy response.body);
 }
 
-async function rejectRequest(context: i32, socket: i32, status: i32): void {
+async function rejectRequest(context: i32, socket: i32, status: i32, timeout: u64): void {
     const response = new HttpResponse();
     response.statusCode = status;
-    await sendResponse(context, socket, "HTTP/1.1", move response, false, true);
+    await sendResponse(context, socket, "HTTP/1.1", move response, false, true, timeout);
 }
 
-async function expireRequest(context: i32, socket: i32): void {
-    await Time.sleep(30000);
+async function expireConnection(context: i32, socket: i32, timeout: u64): void {
+    if (timeout == 0) return;
+    await Time.sleep(timeout);
     closeTcp(context, socket);
 }
 
-async function serveConnection(context: i32, socket: i32,
+async function expireReceive(context: i32, socket: i32, timeout: u64, expired: Atomic<bool>): void {
+    if (timeout == 0) return;
+    await Time.sleep(timeout);
+    expired.store(true);
+    interruptRead(context, socket);
+}
+
+async function readFailure(context: i32, socket: i32, expired: Atomic<bool>, responseTimeout: u64): void {
+    if (expired.load()) await rejectRequest(context, socket, 408, responseTimeout);
+}
+
+async function serveConnection(context: i32, socket: i32, options: HttpServerOptions,
                                move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): void {
     const input = new Input();
-    for (let requestNumber = 0; requestNumber < 100; requestNumber++) {
-        const deadline = expireRequest(context, socket);
+    let reused = false;
+    let remaining = options.maxRequestsPerSocket;
+    while (true) {
+        if (reused && input.size() == 0) {
+            const idle = expireConnection(context, socket, options.keepAliveTimeout);
+            const event = await read(context, socket);
+            cancel(idle);
+            if (event.status < 0 || event.isEnd()) return;
+            input.append(event.bytes);
+        }
+        const expired = new Atomic<bool>(false);
+        const requestDeadline = expireReceive(context, socket, options.requestTimeout, expired);
+        const headersDeadline = expireReceive(context, socket, options.headersTimeout, expired);
         let headerSize = input.findHead();
         while (headerSize == 0 && input.size() < 16384) {
             const event = await read(context, socket);
-            if (event.status < 0 || event.isEnd()) return;
+            if (event.status < 0 || event.isEnd() || expired.load()) {
+                await readFailure(context, socket, expired, options.responseTimeout);
+                return;
+            }
             input.append(event.bytes);
             headerSize = input.findHead();
         }
+        cancel(headersDeadline);
         if (headerSize == 0 || headerSize > 16384) {
-            await rejectRequest(context, socket, 431);
+            await rejectRequest(context, socket, 431, options.responseTimeout);
             return;
         }
         const parsed = parseHead(input.takeHead(headerSize));
         if (parsed.status != 0) {
-            await rejectRequest(context, socket, parsed.status);
+            await rejectRequest(context, socket, parsed.status, options.responseTimeout);
             return;
         }
         if (parsed.expectContinue && (parsed.chunked || parsed.length != 0)) {
+            const writeDeadline = expireConnection(context, socket, options.responseTimeout);
             const sent = await writeBytes(context, socket, bytes.fromString("HTTP/1.1 100 Continue\r\n\r\n"));
+            cancel(writeDeadline);
             if (sent < 0) return;
+            if (expired.load()) {
+                await rejectRequest(context, socket, 408, options.responseTimeout);
+                return;
+            }
         }
         const request = copy parsed.request;
         if (parsed.chunked) {
@@ -109,48 +167,56 @@ async function serveConnection(context: i32, socket: i32,
             let bodyStatus = chunks.feed(input);
             while (bodyStatus == 0) {
                 const event = await read(context, socket);
-                if (event.status < 0 || event.isEnd()) return;
+                if (event.status < 0 || event.isEnd() || expired.load()) {
+                    await readFailure(context, socket, expired, options.responseTimeout);
+                    return;
+                }
                 input.append(event.bytes);
                 bodyStatus = chunks.feed(input);
             }
             if (bodyStatus != 1) {
-                await rejectRequest(context, socket, bodyStatus);
+                await rejectRequest(context, socket, bodyStatus, options.responseTimeout);
                 return;
             }
             request.body = copy chunks.body;
         } else {
             while (input.size() < parsed.length) {
                 const event = await read(context, socket);
-                if (event.status < 0 || event.isEnd()) return;
+                if (event.status < 0 || event.isEnd() || expired.load()) {
+                    await readFailure(context, socket, expired, options.responseTimeout);
+                    return;
+                }
                 input.append(event.bytes);
             }
             request.body = input.take(parsed.length);
         }
-        cancel(deadline);
+        cancel(requestDeadline);
         input.compact();
         const headOnly = request.method == "HEAD";
         const version = copy request.version;
-        const last = !parsed.keepAlive || requestNumber == 99;
+        if (remaining > 0) remaining--;
+        const last = !parsed.keepAlive || (options.maxRequestsPerSocket != 0 && remaining == 0);
         const response = await handler(move request, new HttpResponse());
-        const status = await sendResponse(context, socket, move version, move response, headOnly, last);
+        const status = await sendResponse(context, socket, move version, move response, headOnly, last, options.responseTimeout);
         if (status < 0 || last) return;
+        reused = true;
     }
 }
 
-async function serveQueued(context: i32, queue: Channel<i32>,
+async function serveQueued(context: i32, queue: Channel<i32>, options: HttpServerOptions,
                            move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): void {
     while (true) {
         const socket = await queue.receive();
-        await serveConnection(context, socket, copy handler);
+        await serveConnection(context, socket, options, copy handler);
         closeTcp(context, socket);
     }
 }
 
-async function servePool(context: i32, listener: i32, queue: Channel<i32>, workers: i32,
+async function servePool(context: i32, listener: i32, queue: Channel<i32>, options: HttpServerOptions, workers: i32,
                          move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): i32 {
     if (workers > 0) {
-        const worker = serveQueued(context, queue, copy handler);
-        const status = await servePool(context, listener, queue, workers - 1, move handler);
+        const worker = serveQueued(context, queue, options, copy handler);
+        const status = await servePool(context, listener, queue, options, workers - 1, move handler);
         cancel(worker);
         return status;
     }
@@ -168,6 +234,8 @@ async function servePool(context: i32, listener: i32, queue: Channel<i32>, worke
 }
 
 export async function serve(move server: HttpServer): i32 {
-    const queue = new Channel<i32>(16);
-    return await servePool(server.contextHandle(), server.listenerHandle(), queue, 16, server.copyHandler());
+    const options = server.options;
+    if (!validOptions(options)) return -1;
+    const queue = new Channel<i32>(options.maxConnections as usize);
+    return await servePool(server.contextHandle(), server.listenerHandle(), queue, options, options.maxConnections, server.copyHandler());
 }

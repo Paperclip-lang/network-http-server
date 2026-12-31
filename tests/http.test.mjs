@@ -8,10 +8,11 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 
-async function startServer(t) {
+async function startServer(t, { app = "server", args = [] } = {}) {
   const suffix = process.platform === "win32" ? ".exe" : "";
-  const executable = resolve(process.env.PAPER_HTTP_SERVER ?? `build/server${suffix}`);
-  const child = spawn(executable, [], { cwd: dirname(executable), stdio: ["ignore", "pipe", "pipe"] });
+  const override = app === "server" ? process.env.PAPER_HTTP_SERVER : process.env.PAPER_HTTP_SETTINGS;
+  const executable = resolve(override ?? `build/${app}${suffix}`);
+  const child = spawn(executable, args, { cwd: dirname(executable), stdio: ["ignore", "pipe", "pipe"] });
   const stopped = once(child, "close");
   let diagnostics = "";
   child.stderr.setEncoding("utf8").on("data", chunk => { diagnostics += chunk; });
@@ -25,9 +26,9 @@ async function startServer(t) {
   return port;
 }
 
-function exchange(port, path, { method = "GET", headers, body, chunked = false, expectContinue = false } = {}) {
+function exchange(port, path, { host = "127.0.0.1", method = "GET", headers, body, chunked = false, expectContinue = false } = {}) {
   return new Promise((resolve, reject) => {
-    const client = request({ host: "127.0.0.1", port, path, agent: false, method, headers }, response => {
+    const client = request({ host, port, path, agent: false, method, headers }, response => {
       const fragments = [];
       response.on("data", chunk => fragments.push(chunk));
       response.on("end", () => resolve({
@@ -37,7 +38,8 @@ function exchange(port, path, { method = "GET", headers, body, chunked = false, 
       }));
       response.on("error", reject);
     });
-    client.setTimeout(3000, () => client.destroy(new Error(`Timed out on ${method} ${path}`)));
+    const framing = expectContinue ? " (100-continue)" : chunked ? " (chunked)" : "";
+    client.setTimeout(3000, () => client.destroy(new Error(`Timed out on ${method} ${path}${framing}`)));
     client.on("error", reject);
     if (expectContinue) {
       client.on("continue", () => client.end(body));
@@ -51,12 +53,28 @@ function exchange(port, path, { method = "GET", headers, body, chunked = false, 
   });
 }
 
-async function rawExchange(port, text) {
+async function rawExchange(port, text, paused = 0) {
   const socket = createConnection({ host: "127.0.0.1", port });
   socket.setTimeout(3000, () => socket.destroy(new Error("Timed out waiting for the HTTP connection to close")));
-  socket.write(text);
   const chunks = [];
-  for await (const chunk of socket) chunks.push(chunk);
+  const closed = new Promise(resolve => socket.once("close", resolve));
+  let failure;
+  socket.on("error", error => { failure = error; });
+  try {
+    if (paused) {
+      const first = once(socket, "data");
+      socket.write(text);
+      chunks.push((await first)[0]);
+      socket.pause();
+      await Promise.race([delay(paused), closed]);
+    } else socket.write(text);
+    for await (const chunk of socket) chunks.push(chunk);
+    await closed;
+  } catch (error) {
+    if (!paused || error.code !== "ECONNRESET") throw error;
+    await closed;
+  }
+  if (failure && (!paused || failure.code !== "ECONNRESET")) throw failure;
   return Buffer.concat(chunks).toString("utf8");
 }
 
@@ -108,4 +126,35 @@ test("dispatches callbacks independently and handles HTTP framing", { timeout: 1
   const invalid = await rawExchange(port,
     "POST /echo HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n");
   assert.match(invalid, /^HTTP\/1\.1 400 Bad Request/);
+});
+
+test("listens on a hostname and an IPv6 literal", { timeout: 12_000 }, async t => {
+  const hostnamePort = await startServer(t, { args: ["localhost"] });
+  const viaName = await exchange(hostnamePort, "/", { host: "localhost" });
+  assert.equal(viaName.status, 200);
+  const ipv6Port = await startServer(t, { args: ["::1"] });
+  const viaIpv6 = await exchange(ipv6Port, "/", { host: "::1" });
+  assert.equal(viaIpv6.status, 200);
+});
+
+test("enforces header, request and idle deadlines and the request limit", { timeout: 12_000 }, async t => {
+  const port = await startServer(t, { app: "settings" });
+  const header = await rawExchange(port, "GET / HTTP/1.1\r\nHost: local");
+  assert.match(header, /^HTTP\/1\.1 408 Request Timeout/);
+  const started = performance.now();
+  const body = await rawExchange(port, "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\n\r\na");
+  assert.match(body, /^HTTP\/1\.1 408 Request Timeout/);
+  assert.ok(performance.now() - started >= 250);
+  const idle = await rawExchange(port, "GET / HTTP/1.1\r\nHost: local\r\n\r\n");
+  assert.match(idle, /^HTTP\/1\.1 200 OK/);
+  assert.doesNotMatch(idle, /408 Request Timeout/);
+  const pipeline = await rawExchange(port, "GET / HTTP/1.1\r\nHost: local\r\n\r\n".repeat(3));
+  assert.equal((pipeline.match(/HTTP\/1\.1 200 OK/g) ?? []).length, 2);
+  assert.match(pipeline, /Connection: close/);
+
+  const stopped = await rawExchange(port, "GET /large HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n", 1200);
+  assert.match(stopped, /^HTTP\/1\.1 200 OK/);
+  const boundary = stopped.indexOf("\r\n\r\n");
+  assert.ok(boundary > 0);
+  assert.ok(stopped.length - boundary - 4 < 16 * 1024 * 1024);
 });
