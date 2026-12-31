@@ -1,0 +1,45 @@
+import { bytes } from "std:bytes";
+import { Time } from "std:time";
+import { HttpRequest, HttpResponse } from "../src/message";
+import { createServer, serve } from "../src/server";
+import { socketRead, socketWrite } from "../src/socket";
+import { begin, end, writeText } from "../src/stream";
+
+async function respond(move request: HttpRequest, move response: HttpResponse): HttpResponse {
+    if (request.url != "/stream") {
+        response.statusCode = 404;
+        return response.end("Try /stream\n");
+    }
+    response.setHeader("Content-Type", "text/plain; charset=utf-8");
+    let writer = await begin(move response);
+    writer = await writeText(move writer, "First chunk\n");
+    await Time.sleep(500);
+    writer = await writeText(move writer, "Second chunk\n");
+    return await end(move writer);
+}
+
+async function echo(move request: HttpRequest, move head: u8[]): void {
+    const socket = request.socket;
+    if (request.header("upgrade") != "echo") {
+        await socketWrite(socket, bytes.fromString("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+        return;
+    }
+    const handshake = bytes.fromString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n");
+    const switched = await socketWrite(socket, move handshake);
+    if (switched < 0) return;
+    const initial = await socketWrite(socket, move head);
+    if (initial < 0) return;
+    while (true) {
+        const input = await socketRead(socket);
+        if (input.status < 0 || input.isEnd()) return;
+        const sent = await socketWrite(socket, copy input.bytes);
+        if (sent < 0) return;
+    }
+}
+
+async function main(): i32 {
+    const server = createServer(respond);
+    server.onUpgrade(echo);
+    if (server.listen(8080) < 0) return 1;
+    return await serve(move server);
+}

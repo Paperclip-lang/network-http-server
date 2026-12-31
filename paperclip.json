@@ -8,7 +8,10 @@
   "main": "./src/server.paper",
   "exports": {
     ".": "./src/server.paper",
-    "./message": "./src/message.paper"
+    "./message": "./src/message.paper",
+    "./stream": "./src/stream.paper",
+    "./socket": "./src/socket.paper",
+    "./io": "./src/io.paper"
   },
   "files": ["src", "examples", "README.md", "LICENSE"],
   "engines": { "paper": ">=0.6.0 <0.7.0" },

@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createConnection } from "node:net";
-import { dirname, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 
 async function startServer(t, { app = "server", args = [] } = {}) {
   const suffix = process.platform === "win32" ? ".exe" : "";
-  const override = app === "server" ? process.env.PAPER_HTTP_SERVER : process.env.PAPER_HTTP_SETTINGS;
+  const override = process.env[`PAPER_HTTP_${app.toUpperCase()}`];
   const executable = resolve(override ?? `build/${app}${suffix}`);
   const child = spawn(executable, args, { cwd: dirname(executable), stdio: ["ignore", "pipe", "pipe"] });
   const stopped = once(child, "close");
@@ -157,4 +159,78 @@ test("enforces header, request and idle deadlines and the request limit", { time
   const boundary = stopped.indexOf("\r\n\r\n");
   assert.ok(boundary > 0);
   assert.ok(stopped.length - boundary - 4 < 16 * 1024 * 1024);
+});
+
+test("streams generated and file responses and hands off upgraded sockets", { timeout: 15_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "paper-http-streams-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "bytes.bin");
+  const payload = Buffer.alloc(96_003);
+  for (let index = 0; index < payload.length; index++) payload[index] = index % 256;
+  await writeFile(file, payload);
+  const port = await startServer(t, { app: "streams", args: [file] });
+
+  const delayed = new Promise((resolve, reject) => {
+    const client = request({ port, host: "127.0.0.1", path: "/generated", agent: false }, resolve);
+    client.setTimeout(3000, () => client.destroy(new Error("Timed out reading generated response")));
+    client.on("error", reject);
+    client.end();
+  });
+  const generated = await delayed;
+  assert.equal(generated.headers["transfer-encoding"], "chunked");
+  const chunks = generated[Symbol.asyncIterator]();
+  assert.equal((await chunks.next()).value.toString(), "first");
+  const completion = [];
+  const rest = chunks.next().then(result => { completion.push("second"); return result; });
+  const normal = await exchange(port, "/").then(result => { completion.push("normal"); return result; });
+  assert.equal(normal.bytes.toString(), "true:-1");
+  assert.equal((await rest).value.toString(), "second");
+  assert.deepEqual(completion, ["normal", "second"]);
+  assert.equal((await chunks.next()).done, true);
+
+  const streamed = await exchange(port, "/file");
+  assert.equal(streamed.headers["transfer-encoding"], "chunked");
+  assert.deepEqual(streamed.bytes, payload);
+  const head = await exchange(port, "/fixed", { method: "HEAD" });
+  assert.equal(head.headers["content-length"], "3");
+  assert.equal(head.bytes.length, 0);
+  const bodyless = await exchange(port, "/bodyless");
+  assert.equal(bodyless.status, 204);
+  assert.equal(bodyless.headers["transfer-encoding"], undefined);
+  const oldClient = await rawExchange(port, "GET /generated HTTP/1.0\r\n\r\n");
+  assert.match(oldClient, /^HTTP\/1\.0 200[^]*Connection: close\r\n\r\nfirstsecond$/);
+  assert.doesNotMatch(oldClient, /Transfer-Encoding:/);
+  const keptAlive = await rawExchange(port,
+    "GET /generated HTTP/1.1\r\nHost: local\r\n\r\n" +
+    "GET /fixed HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n");
+  assert.match(keptAlive, /5\r\nfirst\r\n6\r\nsecond\r\n0\r\n\r\nHTTP\/1\.1 200/);
+  assert.match(keptAlive, /Content-Length: 3\r\nConnection: close\r\n\r\nfoo$/);
+  const incomplete = await rawExchange(port, "GET /short HTTP/1.1\r\nHost: local\r\n\r\n");
+  assert.match(incomplete, /Content-Length: 99\r\n\r\nshort$/);
+
+  const socket = createConnection({ port, host: "127.0.0.1" });
+  t.after(() => socket.destroy());
+  socket.setTimeout(3000, () => socket.destroy(new Error("Timed out on upgraded socket")));
+  socket.write("GET /upgrade HTTP/1.1\r\nHost: local\r\nConnection: keep-alive, Upgrade\r\nUpgrade: echo\r\n\r\nfirst");
+  const iter = socket[Symbol.asyncIterator]();
+  let wire = "";
+  while (!wire.endsWith("\r\n\r\nfirst")) {
+    const result = await iter.next();
+    assert.equal(result.done, false);
+    wire += result.value.toString();
+  }
+  assert.match(wire, /^HTTP\/1\.1 101 Switching Protocols\r\n/);
+  socket.write("second");
+  let reply = "";
+  while (reply.length < "second".length) {
+    const result = await iter.next();
+    assert.equal(result.done, false);
+    reply += result.value.toString();
+  }
+  assert.equal(reply, "second");
+
+  await rm(file);
+  const missing = await exchange(port, "/file");
+  assert.equal(missing.status, 404);
+  assert.equal((await exchange(port, "/fixed")).bytes.toString(), "foo");
 });

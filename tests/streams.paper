@@ -1,0 +1,73 @@
+import { bytes } from "std:bytes";
+import { argv } from "std:process";
+import { Time } from "std:time";
+import { HttpRequest, HttpResponse } from "../src/message";
+import { HttpServer, createServerWithClosure, serve } from "../src/server";
+import { socketRead, socketWrite } from "../src/socket";
+import { begin, beginFixed, end, writeText } from "../src/stream";
+import { pipeFile } from "../src/io";
+
+when (target.os == "win32") {
+    extern function flushOutput(stream: usize): i32 from "ucrtbase.dll" as "fflush";
+} else when (target.os == "linux") {
+    extern function flushOutput(stream: usize): i32 from "libc.so.6" as "fflush";
+}
+
+async function upgrade(move request: HttpRequest, move head: u8[]): void {
+    const socket = request.socket;
+    const handshake = bytes.fromString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n");
+    const switched = await socketWrite(socket, move handshake);
+    if (switched < 0) return;
+    const initial = await socketWrite(socket, move head);
+    if (initial < 0) return;
+    while (true) {
+        const input = await socketRead(socket);
+        if (input.status < 0 || input.isEnd()) return;
+        const data = copy input.bytes;
+        const sent = await socketWrite(socket, move data);
+        if (sent < 0) return;
+    }
+}
+
+async function main(): i32 {
+    const args = argv;
+    const file = copy args[1];
+    const server = createServerWithFile(move file);
+    server.onUpgrade(upgrade);
+    const port = server.listen(0);
+    if (port < 0) return 1;
+    print(port);
+    unsafe { flushOutput(0); }
+    return await serve(move server);
+}
+
+function createServerWithFile(move file: string): HttpServer {
+    return createServerWithClosure(move async(move request: HttpRequest, move response: HttpResponse) => {
+        if (request.url == "/file") return await pipeFile(move response, copy file);
+        if (request.url == "/fixed") {
+            let writer = await beginFixed(move response, 3);
+            writer = await writeText(move writer, "foo");
+            return await end(move writer);
+        }
+        if (request.url == "/short") {
+            let writer = await beginFixed(move response, 99);
+            writer = await writeText(move writer, "short");
+            return await end(move writer);
+        }
+        if (request.url == "/bodyless") {
+            response.statusCode = 204;
+            const writer = await begin(move response);
+            return await end(move writer);
+        }
+        if (request.url == "/generated") {
+            let writer = await begin(move response);
+            writer = await writeText(move writer, "first");
+            await Time.sleep(250);
+            writer = await writeText(move writer, "second");
+            return await end(move writer);
+        }
+        const socket = request.socket;
+        const rejected = await socketWrite(socket, bytes.fromString("raw data"));
+        return response.end(`${socket.handle > 0}:${rejected}`);
+    });
+}
