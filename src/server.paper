@@ -30,7 +30,7 @@ export class HttpServer {
     private context: UvContext;
     private listener: i32;
     private upgradeEnabled: bool;
-    private upgrade: async (move HttpRequest, move u8[]) => void;
+    private upgrade: async closure (move HttpRequest, move u8[]) => void;
     private handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse;
 
     constructor(move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse) {
@@ -39,7 +39,7 @@ export class HttpServer {
         this.context = new UvContext();
         this.listener = 0;
         this.upgradeEnabled = false;
-        this.upgrade = ignoreUpgrade;
+        this.upgrade = async (move request, move head) => await ignoreUpgrade(move request, move head);
         this.handler = move handler;
     }
 
@@ -60,12 +60,16 @@ export class HttpServer {
     }
 
     onUpgrade(handler: async (move HttpRequest, move u8[]) => void): void {
+        this.onUpgradeWithClosure(async (move request, move head) => await handler(move request, move head));
+    }
+
+    onUpgradeWithClosure(move handler: async closure (move HttpRequest, move u8[]) => void): void {
         this.upgradeEnabled = true;
-        this.upgrade = handler;
+        this.upgrade = move handler;
     }
 
     hasUpgrade(): bool { return this.upgradeEnabled; }
-    upgradeHandler(): async (move HttpRequest, move u8[]) => void { return this.upgrade; }
+    copyUpgradeHandler(): async closure (move HttpRequest, move u8[]) => void { return copy this.upgrade; }
 
     contextHandle(): i32 { return this.context.handle(); }
     listenerHandle(): i32 { return this.listener; }
@@ -116,7 +120,7 @@ async function readFailure(context: i32, socket: i32, expired: Atomic<bool>, res
 }
 
 async function serveConnection(context: i32, socket: i32, options: HttpServerOptions,
-                               upgradeEnabled: bool, upgrade: async (move HttpRequest, move u8[]) => void,
+                               upgradeEnabled: bool, move upgrade: async closure (move HttpRequest, move u8[]) => void,
                                move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): void {
     const input = new Input();
     let reused = false;
@@ -238,21 +242,21 @@ async function serveConnection(context: i32, socket: i32, options: HttpServerOpt
 }
 
 async function serveQueued(context: i32, queue: Channel<i32>, options: HttpServerOptions,
-                           upgradeEnabled: bool, upgrade: async (move HttpRequest, move u8[]) => void,
+                           upgradeEnabled: bool, move upgrade: async closure (move HttpRequest, move u8[]) => void,
                            move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): void {
     while (true) {
         const socket = await queue.receive();
-        await serveConnection(context, socket, options, upgradeEnabled, upgrade, copy handler);
+        await serveConnection(context, socket, options, upgradeEnabled, copy upgrade, copy handler);
         closeTcp(context, socket);
     }
 }
 
 async function servePool(context: i32, listener: i32, queue: Channel<i32>, options: HttpServerOptions, workers: i32,
-                         upgradeEnabled: bool, upgrade: async (move HttpRequest, move u8[]) => void,
+                         upgradeEnabled: bool, move upgrade: async closure (move HttpRequest, move u8[]) => void,
                          move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): i32 {
     if (workers > 0) {
-        const worker = serveQueued(context, queue, options, upgradeEnabled, upgrade, copy handler);
-        const status = await servePool(context, listener, queue, options, workers - 1, upgradeEnabled, upgrade, move handler);
+        const worker = serveQueued(context, queue, options, upgradeEnabled, copy upgrade, copy handler);
+        const status = await servePool(context, listener, queue, options, workers - 1, upgradeEnabled, move upgrade, move handler);
         cancel(worker);
         return status;
     }
@@ -274,5 +278,5 @@ export async function serve(move server: HttpServer): i32 {
     if (!validOptions(options)) return -1;
     const queue = new Channel<i32>(options.maxConnections as usize);
     return await servePool(server.contextHandle(), server.listenerHandle(), queue, options, options.maxConnections,
-                           server.hasUpgrade(), server.upgradeHandler(), server.copyHandler());
+                           server.hasUpgrade(), server.copyUpgradeHandler(), server.copyHandler());
 }

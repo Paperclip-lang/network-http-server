@@ -1,4 +1,5 @@
 import { io, Stream } from "std:io";
+import { FsError } from "std:fs";
 import { HttpResponse } from "./message";
 import { HttpWritable, begin, end, write } from "./stream";
 
@@ -13,8 +14,10 @@ export async function pipeline(move source: Stream, move writer: HttpWritable): 
 }
 
 export async function pipeFile(move response: HttpResponse, move path: string): HttpResponse {
-    const source = await io.openReadAsync(path);
-    if (!source.isOpen()) {
+    let source: Stream;
+    try {
+        source = await io.openReadAsync(path);
+    } catch (error: FsError) {
         response.statusCode = 404;
         return response.end("File unavailable");
     }

@@ -1,6 +1,6 @@
 # @network/http-server
 
-A callback-based HTTP server for Paper 0.6.0 through 0.11.x. It uses `@network/uv` for awaitable TCP. The accept loop and 16 concurrent connection tasks run on the same Paper executor thread.
+A callback-based HTTP server for Paper 0.13.x. It uses `@network/uv` for awaitable TCP. The accept loop and 16 concurrent connection tasks run on the same Paper executor thread.
 
 ```paper
 import { createServer, serve } from "@network/http-server";
@@ -65,7 +65,7 @@ Use `write(move writer, move chunk)` for binary data. HTTP/1.1 uses chunked fram
 
 ### Files and std:io
 
-Import `pipeline` and `pipeFile` from `@network/http-server/io`. Use Paper 0.11.0 for these APIs. This entry point needs `Stream.readAsync`, `io.openReadAsync` and `Stream.isOpen`.
+Import `pipeline` and `pipeFile` from `@network/http-server/io`. This entry point uses `Stream.readAsync` and `io.openReadAsync`, and handles a checked `FsError` when opening a file.
 
 `return await pipeFile(move res, "assets/example.bin")` opens a regular file for reading and sends it in bounded chunks. It returns 404 if the file cannot be opened. For a known length, use `beginFixed` and `return await pipeline(move source, move writer)`. The pipeline awaits each socket write before reading the next chunk. The file operations run on Paper's native I/O workers, and the HTTP and TCP callbacks share the executor thread.
 
@@ -74,6 +74,9 @@ Import `pipeline` and `pipeFile` from `@network/http-server/io`. Use Paper 0.11.
 `req.socket` identifies the TCP connection. HTTP callbacks receive a buffered request body in `req.body`. Use `destroySocket(req.socket)` from `@network/http-server/socket` to close the connection.
 
 Register an async function with `server.onUpgrade(handler)` before calling `serve`. The handler receives `(move req: HttpRequest, move head: u8[])`. It can send the 101 handshake and read or write raw bytes using `await socketRead(req.socket)` and `await socketWrite(req.socket, move data)`. Process `head` before reading the socket because it contains bytes already received after the HTTP headers. The server closes the socket when the upgrade callback returns. Raw reads and writes are available during this callback. Check `event.status` and `event.isEnd()` after a read, and check the returned status after a write. The upgrade API handles the TCP handoff. Implement the selected protocol's handshake and framing in the handler.
+
+
+Use `server.onUpgradeWithClosure(move handler)` when the upgrade callback captures configuration. An adapter can call `copyUpgradeHandler()` to delegate requests to an existing fallback handler.
 
 ## Run the streaming examples
 
@@ -106,4 +109,4 @@ paper build examples/server.paper -O2 -o build/server
 (cd build && ./server)
 ```
 
-On Windows, copy the bridge from `prebuilt/windows-x64`, build to `build/server.exe` and start it from `build`. The example prints an ephemeral port and accepts an optional bind hostname or IP as its first argument. Build `tests/settings.paper` to `build/settings` (with `.exe` on Windows), and `tests/streams.paper` to `build/streams` with Paper 0.11.0, then run `node --test tests/http.test.mjs`. For only the Paper 0.6.0 baseline tests, run with `--test-name-pattern='dispatches|listens|enforces'` before the test filename. You can also use the [static build flags](https://github.com/Paperclip-lang/network-uv#build-one-executable) with the same example.
+On Windows, copy the bridge from `prebuilt/windows-x64`, build to `build/server.exe` and start it from `build`. The example prints an ephemeral port and accepts an optional bind hostname or IP as its first argument. Build `tests/settings.paper` to `build/settings` (with `.exe` on Windows), and `tests/streams.paper` to `build/streams` with Paper 0.13.0, then run `node --test tests/http.test.mjs`. You can also use the [static build flags](https://github.com/Paperclip-lang/network-uv#build-one-executable) with the same example.
