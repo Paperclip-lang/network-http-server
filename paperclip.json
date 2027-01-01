@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "name": "@network/http-server",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "Apache-2.0",
   "description": "Callback-based HTTP server for Paper's async TCP runtime.",
   "repository": "https://github.com/Paperclip-lang/network-http-server",
@@ -14,9 +14,9 @@
     "./io": "./src/io.paper"
   },
   "files": ["src", "examples", "README.md", "LICENSE"],
-  "engines": { "paper": ">=0.6.0 <0.7.0" },
+  "engines": { "paper": ">=0.6.0 <0.12.0" },
   "dependencies": {
-    "@network/uv": "0.2.0",
-    "@utils/uv-core": "0.2.0"
+    "@network/uv": "0.3.1",
+    "@utils/uv-core": "0.3.1"
   }
 }

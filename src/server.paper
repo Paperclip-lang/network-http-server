@@ -89,8 +89,13 @@ async function sendResponse(context: i32, socket: i32, move version: string,
                             move response: HttpResponse, headOnly: bool, last: bool, timeout: u64): i32 {
     const deadline = expireConnection(context, socket, timeout);
     const sent = await writeBytes(context, socket, response.wireHead(version, last));
-    if (sent < 0 || headOnly || !response.sendsBody()) return sent;
-    return await writeBytes(context, socket, copy response.body);
+    if (sent < 0 || headOnly || !response.sendsBody()) {
+        cancel(deadline);
+        return sent;
+    }
+    const bodySent = await writeBytes(context, socket, copy response.body);
+    cancel(deadline);
+    return bodySent;
 }
 
 async function rejectRequest(context: i32, socket: i32, status: i32, timeout: u64): void {
@@ -131,6 +136,8 @@ async function serveConnection(context: i32, socket: i32, options: HttpServerOpt
         while (headerSize == 0 && input.size() < 16384) {
             const event = await read(context, socket);
             if (event.status < 0 || event.isEnd() || expired.load()) {
+                cancel(headersDeadline);
+                cancel(requestDeadline);
                 await readFailure(context, socket, expired, options.responseTimeout);
                 return;
             }
@@ -139,11 +146,13 @@ async function serveConnection(context: i32, socket: i32, options: HttpServerOpt
         }
         cancel(headersDeadline);
         if (headerSize == 0 || headerSize > 16384) {
+            cancel(requestDeadline);
             await rejectRequest(context, socket, 431, options.responseTimeout);
             return;
         }
         const parsed = parseHead(input.takeHead(headerSize));
         if (parsed.status != 0) {
+            cancel(requestDeadline);
             await rejectRequest(context, socket, parsed.status, options.responseTimeout);
             return;
         }
@@ -167,8 +176,12 @@ async function serveConnection(context: i32, socket: i32, options: HttpServerOpt
             const writeDeadline = expireConnection(context, socket, options.responseTimeout);
             const sent = await writeBytes(context, socket, bytes.fromString("HTTP/1.1 100 Continue\r\n\r\n"));
             cancel(writeDeadline);
-            if (sent < 0) return;
+            if (sent < 0) {
+                cancel(requestDeadline);
+                return;
+            }
             if (expired.load()) {
+                cancel(requestDeadline);
                 await rejectRequest(context, socket, 408, options.responseTimeout);
                 return;
             }
@@ -179,6 +192,7 @@ async function serveConnection(context: i32, socket: i32, options: HttpServerOpt
             while (bodyStatus == 0) {
                 const event = await read(context, socket);
                 if (event.status < 0 || event.isEnd() || expired.load()) {
+                    cancel(requestDeadline);
                     await readFailure(context, socket, expired, options.responseTimeout);
                     return;
                 }
@@ -186,6 +200,7 @@ async function serveConnection(context: i32, socket: i32, options: HttpServerOpt
                 bodyStatus = chunks.feed(input);
             }
             if (bodyStatus != 1) {
+                cancel(requestDeadline);
                 await rejectRequest(context, socket, bodyStatus, options.responseTimeout);
                 return;
             }
@@ -194,6 +209,7 @@ async function serveConnection(context: i32, socket: i32, options: HttpServerOpt
             while (input.size() < parsed.length) {
                 const event = await read(context, socket);
                 if (event.status < 0 || event.isEnd() || expired.load()) {
+                    cancel(requestDeadline);
                     await readFailure(context, socket, expired, options.responseTimeout);
                     return;
                 }

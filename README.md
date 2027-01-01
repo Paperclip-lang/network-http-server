@@ -1,6 +1,6 @@
 # @network/http-server
 
-A callback-based HTTP server for Paper 0.6.0. It uses `@network/uv` for awaitable TCP. The accept loop and 16 concurrent connection tasks run on the same Paper executor thread.
+A callback-based HTTP server for Paper 0.6.0 through 0.11.x. It uses `@network/uv` for awaitable TCP. The accept loop and 16 concurrent connection tasks run on the same Paper executor thread.
 
 ```paper
 import { createServer, serve } from "@network/http-server";
@@ -65,7 +65,7 @@ Use `write(move writer, move chunk)` for binary data. HTTP/1.1 uses chunked fram
 
 ### Files and std:io
 
-Import `pipeline` and `pipeFile` from `@network/http-server/io`. This entry point needs a Paper compiler with `Stream.readAsync`, `io.openReadAsync` and `Stream.isOpen`. Use a [source build from `feature/async-stream-read`](https://github.com/Paperclip-lang/paper-compiler/tree/feature/async-stream-read) until a release includes them. The other entry points work with Paper 0.6.0.
+Import `pipeline` and `pipeFile` from `@network/http-server/io`. Use Paper 0.11.0 for these APIs. This entry point needs `Stream.readAsync`, `io.openReadAsync` and `Stream.isOpen`.
 
 `return await pipeFile(move res, "assets/example.bin")` opens a regular file for reading and sends it in bounded chunks. It returns 404 if the file cannot be opened. For a known length, use `beginFixed` and `return await pipeline(move source, move writer)`. The pipeline awaits each socket write before reading the next chunk. The file operations run on Paper's native I/O workers, and the HTTP and TCP callbacks share the executor thread.
 
@@ -97,7 +97,7 @@ From another terminal, run `curl http://127.0.0.1:8081/file -o received.bin`. On
 
 ## Run from the checkout
 
-Run `paperclip install` once the dependency versions in the manifest are available in the registry. Before publication, use the `feature/tcp-listen-options` checkouts of [`utils-uv-core`](https://github.com/Paperclip-lang/utils-uv-core/tree/feature/tcp-listen-options) and [`network-uv`](https://github.com/Paperclip-lang/network-uv/tree/feature/tcp-listen-options) in `paper_modules/@utils/uv-core` and `paper_modules/@network/uv`. Copy the matching library from `paper_modules/@utils/uv-core/prebuilt/` to the example's output directory, then run the executable from that directory.
+Run `paperclip install` to install the dependency versions in the manifest. Copy the matching library from `paper_modules/@utils/uv-core/prebuilt/` to the example's output directory, then run the executable from that directory.
 
 ```sh
 mkdir -p build
@@ -106,4 +106,4 @@ paper build examples/server.paper -O2 -o build/server
 (cd build && ./server)
 ```
 
-On Windows, copy the bridge from `prebuilt/windows-x64`, build to `build/server.exe` and start it from `build`. The example prints an ephemeral port and accepts an optional bind hostname or IP as its first argument. Build `tests/settings.paper` to `build/settings` (with `.exe` on Windows), and `tests/streams.paper` to `build/streams` with the source compiler described above, then run `node --test tests/http.test.mjs`. For only the Paper 0.6.0 baseline tests, run with `--test-name-pattern='dispatches|listens|enforces'` before the test filename. You can also use the [static build flags](https://github.com/Paperclip-lang/network-uv#build-one-executable) with the same example.
+On Windows, copy the bridge from `prebuilt/windows-x64`, build to `build/server.exe` and start it from `build`. The example prints an ephemeral port and accepts an optional bind hostname or IP as its first argument. Build `tests/settings.paper` to `build/settings` (with `.exe` on Windows), and `tests/streams.paper` to `build/streams` with Paper 0.11.0, then run `node --test tests/http.test.mjs`. For only the Paper 0.6.0 baseline tests, run with `--test-name-pattern='dispatches|listens|enforces'` before the test filename. You can also use the [static build flags](https://github.com/Paperclip-lang/network-uv#build-one-executable) with the same example.
