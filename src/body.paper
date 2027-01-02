@@ -1,0 +1,132 @@
+import { bytes } from "std:bytes";
+import { read } from "@network/uv/async";
+import { isToken, validFieldValue } from "./message";
+import { Input, chunkSize, firstColon } from "./protocol";
+
+class Available {
+    status: i32;
+    finished: bool;
+    data: u8[];
+}
+
+export class BodyReader {
+    private context: i32;
+    private socket: i32;
+    private input: Input;
+    private chunked: bool;
+    private remaining: usize;
+    private limit: usize;
+    private streamed: usize;
+    private phase: i32;
+    private trailers: usize;
+    private framing: usize;
+
+    constructor() {
+        this.context = 0;
+        this.socket = 0;
+        this.input = new Input();
+        this.chunked = false;
+        this.remaining = 0;
+        this.limit = 0;
+        this.streamed = 0;
+        this.phase = 4;
+        this.trailers = 0;
+        this.framing = 0;
+    }
+
+    constructor(context: i32, socket: i32, chunked: bool, length: usize, limit: usize, move first: u8[]) {
+        this.context = context;
+        this.socket = socket;
+        this.input = new Input();
+        this.chunked = chunked;
+        this.remaining = length;
+        this.limit = limit;
+        this.streamed = 0;
+        this.phase = 0;
+        this.trailers = 0;
+        this.framing = 0;
+        this.input.appendStreaming(first);
+    }
+
+    contextHandle(): i32 { return this.context; }
+    socketHandle(): i32 { return this.socket; }
+    append(data: u8[]): void {
+        this.input.appendStreaming(data);
+    }
+
+    poll(): Available {
+        while (true) {
+            if (this.phase == 4) return new Available(0, true, []);
+            if (this.remaining > 0) {
+                let count = this.input.size();
+                if (count == 0) return new Available(0, false, []);
+                if (count > this.remaining) count = this.remaining;
+                if (this.streamed > this.limit || count > this.limit - this.streamed) {
+                    return new Available(413, true, []);
+                }
+                this.remaining -= count;
+                this.streamed += count;
+                if (this.chunked && this.remaining == 0) this.phase = 2;
+                return new Available(0, false, this.input.take(count));
+            }
+            if (!this.chunked) {
+                this.phase = 4;
+                return new Available(0, true, []);
+            }
+            if (this.phase == 2) {
+                if (this.input.size() < 2) return new Available(0, false, []);
+                if (this.input.byteAt(0) != 13 || this.input.byteAt(1) != 10) return new Available(400, true, []);
+                this.input.discard(2);
+                this.phase = 0;
+            } else {
+                const complete = this.input.lineSize();
+                let maximum: usize = 128;
+                if (this.phase == 3) maximum = 8192;
+                if ((complete == 0 && this.input.size() >= maximum) || complete > maximum) return new Available(400, true, []);
+                if (complete == 0) return new Available(0, false, []);
+                const line = bytes.toString(this.input.take(complete - 2));
+                this.input.discard(2);
+                if (this.phase == 3) {
+                    this.trailers += complete;
+                    if (this.trailers > 8192) return new Available(400, true, []);
+                    if (line.length == 0) this.phase = 4;
+                    else {
+                        const colon = firstColon(line);
+                        if (colon == line.length || !isToken(line.slice(0, colon)) || !validFieldValue(line)) {
+                            return new Available(400, true, []);
+                        }
+                    }
+                } else {
+                    this.framing += complete;
+                    if (this.framing > 65536 + this.limit / 16) return new Available(413, true, []);
+                    const size = chunkSize(line, this.limit - this.streamed);
+                    if (size < 0) return new Available((-size) as i32, true, []);
+                    if (size == 0) this.phase = 3;
+                    else this.remaining = size as usize;
+                }
+            }
+        }
+        return new Available(400, true, []);
+    }
+}
+
+export class BodyRead {
+    reader: BodyReader;
+    status: i32;
+    finished: bool;
+    data: u8[];
+}
+
+export async function readBody(move reader: BodyReader): BodyRead {
+    const source = move reader;
+    while (true) {
+        const ready = source.poll();
+        if (ready.status != 0 || ready.finished || ready.data.length > 0) {
+            return new BodyRead(move source, ready.status, ready.finished, copy ready.data);
+        }
+        const event = await read(source.contextHandle(), source.socketHandle());
+        if (event.status < 0 || event.isEnd()) return new BodyRead(move source, 400, true, []);
+        source.append(event.bytes);
+    }
+    return new BodyRead(move source, 400, true, []);
+}

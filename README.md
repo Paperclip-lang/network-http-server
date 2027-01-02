@@ -42,6 +42,12 @@ Set `server.options` before calling `serve`. Timeout values are in milliseconds.
 
 The receive and response timeouts cover network I/O. Each async callback runs between those phases.
 
+## Stream a request body
+
+Register `server.onBodyStream(move limit, move handler)` before serving. The synchronous limit callback receives the parsed request headers. Return the decoded body limit in bytes for requests you want to stream. Return zero to use the normal buffered handler and its 1 MiB body limit. The limit is checked before agreeing to `Expect: 100-continue` for requests with a known length. Chunked bodies are checked as their chunks arrive.
+
+The async handler receives `(move HttpRequest, move HttpResponse, move BodyReader)`. Call `await readBody(move reader)` from `@network/http-server/body`. Each result carries the updated `reader`, a bounded byte array in `data`, and `finished` or an HTTP error status. The bytes are decoded from HTTP framing. The server closes the connection after sending the streaming handler's response, including when a handler rejects an unread body.
+
 ## Stream a response
 
 Set the response status and headers before starting the stream. `begin` sends the headers immediately. Each `await write` waits for the TCP write before allowing the producer to continue. Pass the writer with `move` and return the result of `await end` from the request callback.

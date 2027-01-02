@@ -5,6 +5,7 @@ import { Time } from "std:time";
 import { bytes } from "std:bytes";
 import { HttpRequest, HttpResponse, ResponseTarget } from "./message";
 import { expireConnection, writeBytes } from "./transport";
+import { BodyReader } from "./body";
 import { ChunkedBody, Input, parseHead } from "./protocol";
 
 export struct HttpServerOptions {
@@ -25,12 +26,18 @@ function validOptions(options: HttpServerOptions): bool {
 
 async function ignoreUpgrade(move request: HttpRequest, move head: u8[]): void {}
 
+class StreamingBody {
+    limit: closure (HttpRequest) => usize;
+    handler: async closure (move HttpRequest, move HttpResponse, move BodyReader) => HttpResponse;
+}
+
 export class HttpServer {
     options: HttpServerOptions;
     private context: UvContext;
     private listener: i32;
     private upgradeEnabled: bool;
     private upgrade: async closure (move HttpRequest, move u8[]) => void;
+    private streaming: StreamingBody;
     private handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse;
 
     constructor(move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse) {
@@ -40,6 +47,7 @@ export class HttpServer {
         this.listener = 0;
         this.upgradeEnabled = false;
         this.upgrade = async (move request, move head) => await ignoreUpgrade(move request, move head);
+        this.streaming = new StreamingBody((request) => 0, async (move request, move response, move reader) => move response);
         this.handler = move handler;
     }
 
@@ -70,6 +78,13 @@ export class HttpServer {
 
     hasUpgrade(): bool { return this.upgradeEnabled; }
     copyUpgradeHandler(): async closure (move HttpRequest, move u8[]) => void { return copy this.upgrade; }
+
+    onBodyStream(move limit: closure (HttpRequest) => usize,
+                 move handler: async closure (move HttpRequest, move HttpResponse, move BodyReader) => HttpResponse): void {
+        this.streaming = new StreamingBody(move limit, move handler);
+    }
+
+    copyStreaming(): StreamingBody { return copy this.streaming; }
 
     contextHandle(): i32 { return this.context.handle(); }
     listenerHandle(): i32 { return this.listener; }
@@ -121,7 +136,8 @@ async function readFailure(context: i32, socket: i32, expired: Atomic<bool>, res
 
 async function serveConnection(context: i32, socket: i32, options: HttpServerOptions,
                                upgradeEnabled: bool, move upgrade: async closure (move HttpRequest, move u8[]) => void,
-                               move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): void {
+                               move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse,
+                               move streaming: StreamingBody): void {
     const input = new Input();
     let reused = false;
     let remaining = options.maxRequestsPerSocket;
@@ -176,6 +192,15 @@ async function serveConnection(context: i32, socket: i32, options: HttpServerOpt
             await upgrade(move request, input.take(available));
             return;
         }
+        const selectLimit = streaming.limit;
+        const streamLimit = selectLimit(request);
+        let limit: usize = 1048576;
+        if (streamLimit > 0) limit = streamLimit;
+        if (parsed.length > limit) {
+            cancel(requestDeadline);
+            await rejectRequest(context, socket, 413, options.responseTimeout);
+            return;
+        }
         if (parsed.expectContinue && (parsed.chunked || parsed.length != 0)) {
             const writeDeadline = expireConnection(context, socket, options.responseTimeout);
             const sent = await writeBytes(context, socket, bytes.fromString("HTTP/1.1 100 Continue\r\n\r\n"));
@@ -189,6 +214,21 @@ async function serveConnection(context: i32, socket: i32, options: HttpServerOpt
                 await rejectRequest(context, socket, 408, options.responseTimeout);
                 return;
             }
+        }
+        if (streamLimit > 0) {
+            const size = input.size();
+            const reader = new BodyReader(context, socket, parsed.chunked, parsed.length, streamLimit, input.take(size));
+            const version = copy request.version;
+            const headOnly = request.method == "HEAD";
+            const target = new ResponseTarget(context, socket, version == "HTTP/1.0", headOnly, true, options.responseTimeout);
+            const streamHandler = copy streaming.handler;
+            const response = await streamHandler(move request, new HttpResponse(move target), move reader);
+            cancel(requestDeadline);
+            if (response.streamingResult() == 0) {
+                if (expired.load() && response.statusCode == 400) response.statusCode = 408;
+                await sendResponse(context, socket, move version, move response, headOnly, true, options.responseTimeout);
+            }
+            return;
         }
         if (parsed.chunked) {
             const chunks = new ChunkedBody();
@@ -243,20 +283,22 @@ async function serveConnection(context: i32, socket: i32, options: HttpServerOpt
 
 async function serveQueued(context: i32, queue: Channel<i32>, options: HttpServerOptions,
                            upgradeEnabled: bool, move upgrade: async closure (move HttpRequest, move u8[]) => void,
-                           move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): void {
+                           move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse,
+                           move streaming: StreamingBody): void {
     while (true) {
         const socket = await queue.receive();
-        await serveConnection(context, socket, options, upgradeEnabled, copy upgrade, copy handler);
+        await serveConnection(context, socket, options, upgradeEnabled, copy upgrade, copy handler, copy streaming);
         closeTcp(context, socket);
     }
 }
 
 async function servePool(context: i32, listener: i32, queue: Channel<i32>, options: HttpServerOptions, workers: i32,
                          upgradeEnabled: bool, move upgrade: async closure (move HttpRequest, move u8[]) => void,
-                         move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse): i32 {
+                         move handler: async closure (move HttpRequest, move HttpResponse) => HttpResponse,
+                         move streaming: StreamingBody): i32 {
     if (workers > 0) {
-        const worker = serveQueued(context, queue, options, upgradeEnabled, copy upgrade, copy handler);
-        const status = await servePool(context, listener, queue, options, workers - 1, upgradeEnabled, move upgrade, move handler);
+        const worker = serveQueued(context, queue, options, upgradeEnabled, copy upgrade, copy handler, copy streaming);
+        const status = await servePool(context, listener, queue, options, workers - 1, upgradeEnabled, move upgrade, move handler, move streaming);
         cancel(worker);
         return status;
     }
@@ -278,5 +320,5 @@ export async function serve(move server: HttpServer): i32 {
     if (!validOptions(options)) return -1;
     const queue = new Channel<i32>(options.maxConnections as usize);
     return await servePool(server.contextHandle(), server.listenerHandle(), queue, options, options.maxConnections,
-                           server.hasUpgrade(), server.copyUpgradeHandler(), server.copyHandler());
+                           server.hasUpgrade(), server.copyUpgradeHandler(), server.copyHandler(), server.copyStreaming());
 }

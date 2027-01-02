@@ -41,10 +41,16 @@ export class Input {
     }
 
     take(count: usize): u8[] {
-        const result: u8[] = [];
-        for (let index: usize = 0; index < count; index++) result.push(this.data[this.start + index]);
+        const data = bytes.slice(this.data, this.start, this.start + count);
         this.start += count;
-        return move result;
+        return move data;
+    }
+
+    appendStreaming(chunk: u8[]): void {
+        const unread = bytes.slice(this.data, this.start, this.data.length);
+        this.data = bytes.fromString(bytes.toString(unread) + bytes.toString(chunk));
+        this.start = 0;
+        this.scan = 0;
     }
 
     takeHead(count: usize): string {
@@ -80,7 +86,7 @@ function fail(status: i32): ParsedHead {
     return new ParsedHead(status, new HttpRequest("", "", "HTTP/1.1", [], []), 0, false, false, false, false);
 }
 
-function firstColon(line: string): usize {
+export function firstColon(line: string): usize {
     for (let index: usize = 0; index < line.length; index++) {
         if (line[index] == 58) return index;
     }
@@ -140,8 +146,9 @@ export function parseHead(text: string): ParsedHead {
             for (let index: usize = 0; index < value.length; index++) {
                 const digit = value[index];
                 if (digit < 48 || digit > 57) return fail(400);
-                length = length * 10 + (digit as usize) - 48;
-                if (length > 1048576) return fail(413);
+                const number = (digit as usize) - 48;
+                if (length > (9223372036854775807 - number) / 10) return fail(413);
+                length = length * 10 + number;
             }
         } else if (name == "transfer-encoding") {
             if (hasTransfer) return fail(400);
@@ -183,18 +190,19 @@ function hexValue(code: u8): i32 {
 }
 
 // Returns a chunk size or a negative HTTP status.
-function chunkSize(line: string): i32 {
-    let size: i32 = 0;
+export function chunkSize(line: string, limit: usize): i64 {
+    let size: usize = 0;
     let index: usize = 0;
     while (index < line.length && line[index] != 59) {
         const digit = hexValue(line[index]);
         if (digit < 0) return -400;
-        size = size * 16 + digit;
-        if (size > 1048576) return -413;
+        const part = digit as usize;
+        if (part > limit || size > (limit - part) / 16) return -413;
+        size = size * 16 + part;
         index++;
     }
     if (index == 0 || !validFieldValue(line)) return -400;
-    return size;
+    return size as i64;
 }
 
 export class ChunkedBody {
@@ -246,8 +254,8 @@ export class ChunkedBody {
                     const colon = firstColon(line);
                     if (colon == line.length || !isToken(line.slice(0, colon)) || !validFieldValue(line)) return 400;
                 } else {
-                    const size = chunkSize(line);
-                    if (size < 0) return -size;
+                    const size = chunkSize(line, 1048576);
+                    if (size < 0) return (-size) as i32;
                     if (size == 0) this.trailers = true;
                     else {
                         this.remaining = size as usize;
