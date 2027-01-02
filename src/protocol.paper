@@ -87,24 +87,24 @@ function fail(status: i32): ParsedHead {
 }
 
 export function firstColon(line: string): usize {
-    for (let index: usize = 0; index < line.length; index++) {
-        if (line[index] == 58) return index;
+    for (let index: usize = 0; index < line.byteLength; index++) {
+        if (line.byteAt(index) == 58) return index;
     }
-    return line.length;
+    return line.byteLength;
 }
 
 function trimOws(text: string): string {
     let start: usize = 0;
-    let end = text.length;
-    while (start < end && (text[start] == 32 || text[start] == 9)) start++;
-    while (end > start && (text[end - 1] == 32 || text[end - 1] == 9)) end--;
-    return text.slice(start, end);
+    let end = text.byteLength;
+    while (start < end && (text.byteAt(start) == 32 || text.byteAt(start) == 9)) start++;
+    while (end > start && (text.byteAt(end - 1) == 32 || text.byteAt(end - 1) == 9)) end--;
+    return text.byteSlice(start, end);
 }
 
 function validTarget(target: string): bool {
-    if (target.length == 0) return false;
-    for (let index: usize = 0; index < target.length; index++) {
-        if (target[index] <= 32 || target[index] >= 127 || target[index] == 35) return false;
+    if (target.byteLength == 0) return false;
+    for (let index: usize = 0; index < target.byteLength; index++) {
+        if (target.byteAt(index) <= 32 || target.byteAt(index) >= 127 || target.byteAt(index) == 35) return false;
     }
     return true;
 }
@@ -131,11 +131,11 @@ export function parseHead(text: string): ParsedHead {
     for (let row: usize = 1; row < lines.length; row++) {
         const field = copy lines[row];
         const colon = firstColon(field);
-        if (colon == field.length) return fail(400);
-        const originalName = field.slice(0, colon);
+        if (colon == field.byteLength) return fail(400);
+        const originalName = field.byteSlice(0, colon);
         if (!isToken(originalName)) return fail(400);
         const name = lowerAscii(originalName);
-        const value = trimOws(field.slice(colon + 1, field.length));
+        const value = trimOws(field.byteSlice(colon + 1, field.byteLength));
         if (!validFieldValue(value)) return fail(400);
         if (name == "host") {
             if (hasHost || value.length == 0) return fail(400);
@@ -143,8 +143,8 @@ export function parseHead(text: string): ParsedHead {
         } else if (name == "content-length") {
             if (hasLength || value.length == 0) return fail(400);
             hasLength = true;
-            for (let index: usize = 0; index < value.length; index++) {
-                const digit = value[index];
+            for (let index: usize = 0; index < value.byteLength; index++) {
+                const digit = value.byteAt(index);
                 if (digit < 48 || digit > 57) return fail(400);
                 const number = (digit as usize) - 48;
                 if (length > (9223372036854775807 - number) / 10) return fail(413);
@@ -193,8 +193,8 @@ function hexValue(code: u8): i32 {
 export function chunkSize(line: string, limit: usize): i64 {
     let size: usize = 0;
     let index: usize = 0;
-    while (index < line.length && line[index] != 59) {
-        const digit = hexValue(line[index]);
+    while (index < line.byteLength && line.byteAt(index) != 59) {
+        const digit = hexValue(line.byteAt(index));
         if (digit < 0) return -400;
         const part = digit as usize;
         if (part > limit || size > (limit - part) / 16) return -413;
@@ -252,7 +252,7 @@ export class ChunkedBody {
                 if (this.trailers) {
                     if (count == 2) return 1;
                     const colon = firstColon(line);
-                    if (colon == line.length || !isToken(line.slice(0, colon)) || !validFieldValue(line)) return 400;
+                    if (colon == line.byteLength || !isToken(line.byteSlice(0, colon)) || !validFieldValue(line)) return 400;
                 } else {
                     const size = chunkSize(line, 1048576);
                     if (size < 0) return (-size) as i32;

@@ -92,7 +92,7 @@ export class BodyReader {
                     if (line.length == 0) this.phase = 4;
                     else {
                         const colon = firstColon(line);
-                        if (colon == line.length || !isToken(line.slice(0, colon)) || !validFieldValue(line)) {
+                        if (colon == line.byteLength || !isToken(line.byteSlice(0, colon)) || !validFieldValue(line)) {
                             return new Available(400, true, []);
                         }
                     }
